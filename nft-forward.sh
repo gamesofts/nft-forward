@@ -374,7 +374,9 @@ cmd_install() {
   local src
   src="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
   [[ -r "$src" ]] || die "无法读取当前脚本: $src"
-  install -m 0755 "$src" "$SELF_INSTALL"
+  if [[ "$src" != "$SELF_INSTALL" ]]; then
+    install -m 0755 "$src" "$SELF_INSTALL"
+  fi
 
   cat > "$SERVICE_FILE" <<EOF_SERVICE
 [Unit]
