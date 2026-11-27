@@ -18,7 +18,7 @@ set -Eeuo pipefail
 #   help
 
 PROGRAM="nft-forward"
-VERSION="1.1.0"
+VERSION="1.2.0"
 SELF_INSTALL="/usr/local/sbin/${PROGRAM}"
 CONFIG_FILE="/etc/${PROGRAM}.conf"
 SERVICE_FILE="/etc/systemd/system/${PROGRAM}.service"
@@ -62,8 +62,10 @@ nft-forward - nftables TCP/UDP 双栈端口转发管理工具
   * 每条规则同时转发 TCP 和 UDP。
   * IPv4 入站只转发到 IPv4 目标；IPv6 入站只转发到 IPv6 目标。
   * 仅对本工具创建的 DNAT 目标执行 MASQUERADE。
+  * 自动启用高乱序 NAT 防护：设置 nf_conntrack_tcp_be_liberal=1、
+    nf_conntrack_tcp_ignore_invalid_rst=1（内核支持时），并在 prerouting 丢弃无效 TCP/UDP 包。
   * 不会清空或覆盖 ufw、firewalld 或其他自定义 nftables 规则。
-  * 卸载时不会自动卸载 nftables 软件包，也不会强制关闭系统 IP 转发，
+  * 卸载时不会自动卸载 nftables 软件包，也不会强制修改系统 IP 转发或 conntrack 内核参数，
     以免影响其他依赖 nftables/路由转发的服务。
 USAGE
 }
@@ -150,7 +152,28 @@ enable_forwarding() {
   fi
 }
 
+# High-reordering NAT forwarding conntrack tuning:
+# - nf_conntrack_tcp_be_liberal=1: avoid marking out-of-window TCP packets INVALID
+# - nf_conntrack_tcp_ignore_invalid_rst=1: ignore out-of-window RSTs in conntrack (Linux 5.15+)
+tune_conntrack() {
+  if [[ ! -e /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal ]] && command -v modprobe >/dev/null 2>&1; then
+    modprobe nf_conntrack 2>/dev/null || true
+  fi
+
+  if [[ -w /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal ]]; then
+    printf '1\n' > /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal 2>/dev/null || true
+  fi
+
+  if [[ -w /proc/sys/net/netfilter/nf_conntrack_tcp_ignore_invalid_rst ]]; then
+    printf '1\n' > /proc/sys/net/netfilter/nf_conntrack_tcp_ignore_invalid_rst 2>/dev/null || true
+  fi
+}
+
 # Build our own isolated nftables tables. We never flush the global ruleset.
+# Drop ct state invalid TCP/UDP packets in prerouting (after conntrack -200,
+# before dstnat -100 and routing) so un-NAT'd invalid packets cannot hit the
+# local stack (triggering spurious RSTs) or leak un-masqueraded, while leaving
+# loopback and ICMP/ICMPv6 (e.g. IPv6 NDP) untouched.
 create_table4() {
   nft delete table ip "$TABLE4" 2>/dev/null || true
   nft -f - <<EOF4
@@ -161,6 +184,11 @@ table ip $TABLE4 {
 
     set targets {
         type ipv4_addr . inet_service
+    }
+
+    chain prerouting_filter {
+        type filter hook prerouting priority mangle; policy accept;
+        ct state invalid iifname != "lo" meta l4proto { tcp, udp } drop
     }
 
     chain prerouting {
@@ -188,6 +216,11 @@ table ip6 $TABLE6 {
 
     set targets {
         type ipv6_addr . inet_service
+    }
+
+    chain prerouting_filter {
+        type filter hook prerouting priority mangle; policy accept;
+        ct state invalid iifname != "lo" meta l4proto { tcp, udp } drop
     }
 
     chain prerouting {
@@ -234,11 +267,14 @@ apply_rules() {
   install_nftables
   ensure_config
   enable_forwarding
+  tune_conntrack
 
   create_table4
   create_table6
   apply_family 4 "$TABLE4" ip
   apply_family 6 "$TABLE6" ip6
+  # Re-apply in case nf_conntrack was only auto-loaded when nftables tables were created.
+  tune_conntrack
 
   log "转发规则已应用。"
 }
@@ -344,6 +380,8 @@ cmd_status() {
   printf '%s 版本: %s\n' "$PROGRAM" "$VERSION"
   printf 'IPv4 转发: %s\n' "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo unavailable)"
   printf 'IPv6 转发: %s\n' "$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || echo unavailable)"
+  printf 'conntrack tcp_be_liberal: %s\n' "$(cat /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal 2>/dev/null || echo unavailable)"
+  printf 'conntrack tcp_ignore_invalid_rst: %s\n' "$(cat /proc/sys/net/netfilter/nf_conntrack_tcp_ignore_invalid_rst 2>/dev/null || echo unavailable)"
 
   if command -v systemctl >/dev/null 2>&1; then
     printf '开机自启: %s\n' "$(systemctl is-enabled "$PROGRAM.service" 2>/dev/null || true)"
@@ -498,7 +536,7 @@ cmd_uninstall() {
 
   rm -f "$SELF_INSTALL"
   log "nft-forward 已卸载。"
-  log "nftables 软件包和系统 IP 转发参数未被修改。"
+  log "nftables 软件包和系统 IP 转发/conntrack 内核参数未被修改。"
 }
 
 pause_menu() {
