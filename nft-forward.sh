@@ -18,7 +18,7 @@ set -Eeuo pipefail
 #   help
 
 PROGRAM="nft-forward"
-VERSION="1.2.0"
+VERSION="1.3.0"
 SELF_INSTALL="/usr/local/sbin/${PROGRAM}"
 CONFIG_FILE="/etc/${PROGRAM}.conf"
 SERVICE_FILE="/etc/systemd/system/${PROGRAM}.service"
@@ -64,6 +64,7 @@ nft-forward - nftables TCP/UDP 双栈端口转发管理工具
   * 仅对本工具创建的 DNAT 目标执行 MASQUERADE。
   * 自动启用高乱序 NAT 防护：设置 nf_conntrack_tcp_be_liberal=1、
     nf_conntrack_tcp_ignore_invalid_rst=1（内核支持时），并在 prerouting 丢弃无效 TCP/UDP 包。
+  * 自动对转发的 TCP 连接（SYN/SYN+ACK）按路径 MTU 钳制 MSS，避免 MTU 黑洞导致卡顿/断流。
   * 不会清空或覆盖 ufw、firewalld 或其他自定义 nftables 规则。
   * 卸载时不会自动卸载 nftables 软件包，也不会强制修改系统 IP 转发或 conntrack 内核参数，
     以免影响其他依赖 nftables/路由转发的服务。
@@ -170,10 +171,12 @@ tune_conntrack() {
 }
 
 # Build our own isolated nftables tables. We never flush the global ruleset.
-# Drop ct state invalid TCP/UDP packets in prerouting (after conntrack -200,
-# before dstnat -100 and routing) so un-NAT'd invalid packets cannot hit the
-# local stack (triggering spurious RSTs) or leak un-masqueraded, while leaving
-# loopback and ICMP/ICMPv6 (e.g. IPv6 NDP) untouched.
+# - Drop ct state invalid TCP/UDP packets in prerouting (after conntrack -200,
+#   before dstnat -100 and routing) so un-NAT'd invalid packets cannot hit the
+#   local stack (triggering spurious RSTs) or leak un-masqueraded, while leaving
+#   loopback and ICMP/ICMPv6 (e.g. IPv6 NDP) untouched.
+# - Clamp TCP MSS to outgoing route MTU on SYN/SYN+ACK for DNAT'd flows in
+#   forward to prevent PMTUD blackholes on tunnels/PPPoE/cross-border links.
 create_table4() {
   nft delete table ip "$TABLE4" 2>/dev/null || true
   nft -f - <<EOF4
@@ -195,6 +198,11 @@ table ip $TABLE4 {
         type nat hook prerouting priority dstnat; policy accept;
         fib daddr type local meta l4proto tcp dnat ip to tcp dport map @forwards
         fib daddr type local meta l4proto udp dnat ip to udp dport map @forwards
+    }
+
+    chain forward {
+        type filter hook forward priority mangle; policy accept;
+        tcp flags & (syn | rst) == syn ct status dnat tcp option maxseg size set rt mtu
     }
 
     chain postrouting {
@@ -227,6 +235,11 @@ table ip6 $TABLE6 {
         type nat hook prerouting priority dstnat; policy accept;
         fib daddr type local meta l4proto tcp dnat ip6 to tcp dport map @forwards
         fib daddr type local meta l4proto udp dnat ip6 to udp dport map @forwards
+    }
+
+    chain forward {
+        type filter hook forward priority mangle; policy accept;
+        tcp flags & (syn | rst) == syn ct status dnat tcp option maxseg size set rt mtu
     }
 
     chain postrouting {
